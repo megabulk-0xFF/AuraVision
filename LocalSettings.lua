@@ -1,0 +1,3 @@
+-- Optional per-installation profile preferences.
+local _,P=...
+P.localStacks={}
