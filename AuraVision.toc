@@ -2,7 +2,8 @@
 ## Title: AuraVision
 ## Author: Megabulk
 ## X-License: All Rights Reserved
-## Version: 0.32
+## X-Curse-Project-ID: 1886917
+## Version: 1.0.0
 ## Notes: Отображает баффы и проки персонажа, а также дебаффы на цели. Показывает время действия и количество стаков.
 ## IconTexture: Interface\AddOns\AuraVision\Logo.tga
 ## SavedVariables: AuraVisionAccount

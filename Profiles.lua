@@ -109,10 +109,18 @@ end
 local options={"width","rowHeight","gap","iconSize","countSize","hideCounts","x","y","angle"}
 local legacy=#options
 for _,k in ipairs({"opacity","font","textSize","hideNames"}) do options[#options+1]=k end
-local fields={"id","name","sid","pic","item","bind","seconds","learned","stackable","barPos","learnedID","minStacks"}
-local limits={minStacks={2,999},opacity={10,100},font={1,3},textSize={9,22},width={140,520},rowHeight={16,48},gap={0,100},iconSize={20,90},countSize={10,26},
+local beforeComboStyles=#options
+options[#options+1]="comboStyle"
+local beforeComboToggle=#options
+options[#options+1]="hideCombo"
+local beforeComboOffset=#options
+options[#options+1]="comboY"
+P.comboRange=100
+P.comboStyles={"Рубины","Когти","Луны","Кошачьи глаза","Стрелы","Зелёные клинки"}
+local fields={"id","name","sid","pic","item","bind","seconds","learned","stackable","barPos","learnedID","minStacks","selfBuff","sourceItem"}
+local limits={comboY={-P.comboRange,P.comboRange},comboStyle={1,#P.comboStyles},minStacks={2,999},opacity={10,100},font={1,3},textSize={9,22},width={140,520},rowHeight={16,48},gap={0,100},iconSize={20,90},countSize={10,26},
  x={-30000,30000},y={-30000,30000},angle={-10,10},seconds={0,864000},learned={0,864000},barPos={1,500}}
-local flags={hideNames=true,hideCounts=true,item=true,stackable=true}
+local flags={selfBuff=true,hideNames=true,hideCounts=true,hideCombo=true,item=true,stackable=true}
 local function encode(data,keys)
  local parts={}
  for i,k in ipairs(keys) do
@@ -148,7 +156,7 @@ local function decode(line,keys)
    end
   end
  end
- assert(i==#keys or (keys==options and i==legacy) or (keys==fields and i==#fields-1))
+ assert(i==#keys or (keys==options and (i==legacy or i==beforeComboStyles or i==beforeComboToggle or i==beforeComboOffset)) or (keys==fields and i>=#fields-3))
  return result
 end
 local function checksum(s)

@@ -1,36 +1,40 @@
 # AuraVision
 
-**0.32 Beta** · Megabulk
+**1.0.0** · Megabulk · World of Warcraft Forever · Russian interface
 
-AuraVision tracks your buffs, procs and target debuffs in World of Warcraft: Forever. Arrange effects by priority and choose a timer bar or a framed icon for each player proc.
+Track your buffs, procs and target debuffs with timer bars and icons. Rogues and Druids in Cat Form can also see combo points under the target's cast bar.
 
-## Getting started
+[CurseForge](https://www.curseforge.com/wow/addons/auravision) · [Releases](https://github.com/megabulk-0xFF/AuraVision/releases) · [Changelog](CHANGELOG.md)
 
-1. Type `/av` to open the editor. A fresh installation starts empty.
-2. Drag a spell into the editor to track a target effect. If the debuff uses a different spell ID, select **ID дебаффа** and enter the aura ID.
-3. In **Мои проки**, add a player buff by its exact name or aura ID. Click its display button to switch between an icon and a bar.
-4. Drag rows to reorder them. In **Настройки**, preview your layout for 40 seconds without entering combat.
+## Начало работы
 
-## Profiles and layout
+1. Откройте редактор командой `/av`. При первой установке список эффектов пуст.
+2. Перетащите умение или предмет на вкладку «Полоски». Аддон показывает распознанные усиления персонажа зелёным. Если у дебаффа цели другой ID, выберите строку и укажите ID эффекта.
+3. Во вкладке «Мои проки» добавьте бафф по точному названию или ID самой ауры. Для прока можно выбрать полоску или иконку.
+4. Перетащите строки в нужном порядке. Для эффектов со стаками можно задать порог отображения.
 
-- Separate profiles for each character and talent group. Double-click a profile to rename it.
-- Import and export individual profiles with a text code.
-- Adjust opacity, fonts, bar dimensions, spacing and icon size.
-- Set minimum stacks for recognized stackable effects.
+## Комбо-очки
 
-## Beta limitations
+Выберите `/av` → «Настройки» → «Комбо-очки». Разбойник по умолчанию видит зелёные клинки, друид в облике кошки — кошачьи глаза. В этом разделе можно сменить стиль, скрыть ряд или включить тест на 40 секунд. Без цели рядом с окном появится пример. При входе в бой тест завершится.
 
-Russian interface. Designed for WoW Forever 1.60.1 (Interface 16001). Combat restrictions can hide stack counts from addons. When that happens, a native WoW bar may appear below your preferred threshold. Brief flicker during stack or target changes is under investigation.
+Стрелки сдвигают ряд на одну единицу, с зажатым Shift — на пять. «Сброс» возвращает стандартную высоту. В бою для отображения очков нужна видимая полоска здоровья цели.
 
-Use `/av move` to reposition the display, `/av move reset` to restore its position and `/av procs` to check player effects.
+## Профили
 
-## Manual installation
+Профили разделены по персонажам и наборам талантов. Дважды щёлкните по имени профиля для переименования. Для переноса настроек между персонажами используйте «Экспорт» и «Импорт».
 
-Extract the release ZIP into `_forever_/Interface/AddOns/`. The resulting path should be `AddOns/AuraVision/AuraVision.toc`. Restart the game.
+## English quick start
 
-## По-русски
+Type `/av` to open the editor. Drag a spell or item onto **Полоски** to track its effect. Use **Мои проки** to add a player buff by its exact name or aura ID. Drag rows to set their priority. Open **Настройки** to change the layout and preview combo points, even without a target. Use **Профили** to manage profiles by character and talent group.
 
-Откройте настройки командой `/av`. Добавьте дебаффы цели на вкладке «Полоски», а собственные усиления на вкладке «Мои проки». Для проков используйте ID самого баффа. Профили хранятся отдельно для каждого персонажа и набора талантов.
+- `/av move` toggles panel positioning. Use `/av move reset` to restore the default position.
+- `/av procs` checks player buffs. `/av check` checks target effects.
+
+## Installation and compatibility
+
+Extract the release ZIP into `_forever_/Interface/AddOns/`. Check that the file is at `AddOns/AuraVision/AuraVision.toc` and restart WoW. The addon targets WoW Forever 1.60.1 (Interface 16001).
+
+Combat restrictions can hide stack counts from addons. When that happens, a native WoW bar may appear below your preferred threshold. A bar may briefly flicker when stacks or targets change.
 
 ## License
 

@@ -102,11 +102,18 @@ local function cleanHistory(now)
   if not next(effects) then history[guid]=nil end
  end
 end
+-- Breakable roots cannot be inferred from a cast timer.
+local rootName
+local function roots(e)
+ if e.item then return false end
+ if rootName==nil then rootName=spell(339) or false end
+ return e.sid==339 or e.bind==339 or e.name==rootName or e.name=="Гнев деревьев" or e.name=="Entangling Roots"
+end
 local function rememberCast(id)
  if secret(id) or not id or not UnitExists("target") then return end
  local name=spell(id)
  for _,e in ipairs(db.list) do
-  if accepts(e,id,name) or (not e.item and id==e.sid) then
+  if not roots(e) and (accepts(e,id,name) or (not e.item and id==e.sid)) then
    local d=e.seconds or e.learned or (not e.item and 12)
    if d and d>0 then current(true)[e]={duration=d,expires=GetTime()+d,pending=GetTime()+.5} end
   end
@@ -336,6 +343,62 @@ local function saveOrder(list,omit)
  end
  db.list=dots
 end
+local function helpful(e)
+ local id=e.bind or e.sid
+ if not id then return false end
+ if e.item and not e.bind then
+  local info=(C_Item and C_Item.GetItemInfoInstant) or GetItemInfoInstant
+  if info then
+   local _,_,_,_,_,kind,sub=info(e.id)
+   if kind==0 and (sub==1 or sub==2 or sub==3) then return true end
+  end
+  if e.name:find("зелье") or e.name:find("Зелье") or e.name:find("Potion") then return true end
+ end
+ local good=(C_Spell and C_Spell.IsSpellHelpful) or IsHelpfulSpell
+ local bad=(C_Spell and C_Spell.IsSpellHarmful) or IsHarmfulSpell
+ if good then
+  local ok,result=pcall(good,id)
+  if ok and result then
+   if bad then local valid,harm=pcall(bad,id) if valid and harm then return false end end
+   return true
+  end
+ end
+ return false
+end
+local function moveBuff(e,pos)
+ local id=e.bind or e.sid
+ if not id then return end
+ for _,proc in ipairs(db.procs) do
+  if proc.id==id then
+   proc.selfBuff=true
+   proc.barPos=proc.barPos or pos
+   return proc
+  end
+ end
+ if e.item then e.sourceItem=e.id end
+ e.id,e.bind,e.item=id,nil,nil
+ e.selfBuff,e.barPos=true,pos
+ table.insert(db.procs,e)
+ return e
+end
+local function migrateBuffs()
+ local list=merged()
+ local changed=false
+ for i,e in ipairs(list) do
+  if not e.barPos and helpful(e) then
+   local buff=moveBuff(e,i)
+   if buff~=e then list[i]=buff end
+   changed=true
+  end
+ end
+ if changed then
+  local unique,seen={},{}
+  for _,e in ipairs(list) do
+   if not seen[e] then unique[#unique+1]=e seen[e]=true end
+  end
+  saveOrder(unique)
+ end
+end
 local iconOrigin=CreateFrame("Frame",nil,UIParent)
 iconOrigin:SetSize(1,1)
 local function iconPoint(f,i)
@@ -425,6 +488,11 @@ local function prepareSlot(id,index,e,key)
    b:SetApplicationCount(count)
   end
   slot.ready=true
+ end
+ if slot.line and slot.buffColor~=e.selfBuff then
+  if e.selfBuff then slot.line:SetStatusBarColor(.16,.78,.34)
+  else slot.line:SetStatusBarColor(.12,.67,.68) end
+  slot.buffColor=e.selfBuff
  end
  if slot.font~=db.font or slot.textSize~=db.textSize or slot.hideNames~=db.hideNames or slot.size~=size then
   slot.font,slot.textSize,slot.hideNames=db.font,db.textSize,db.hideNames
@@ -568,6 +636,201 @@ local function traceRow(slot,id,state,count,y)
  log[#log+1]=string.format("%.3f %s %s %s stacks=%s y=%d",GetTime(),tostring(id),state,shown,tostring(count),y)
  if #log>80 then table.remove(log,1) end
 end
+-- Nameplates are pooled. Anchor our own frame, never change the plate or its cast bar.
+local w,comboTestUntil
+local updateCombo,comboPlateEvent,checkComboPlate,comboArt
+do
+ local combo=CreateFrame("Frame","AuraVisionCombo",UIParent)
+ combo:Hide()
+ combo:EnableMouse(false)
+ combo:SetFrameStrata("HIGH")
+ combo.gems={}
+ local anchor,token,spacing,offset,watch,elapsed=nil,nil,0,0,false,0
+ local layoutDirty=true
+ local sample,sampleHP,sampleSide
+ local function samplePlate()
+  -- Keep the test visible even with no target and a completely empty profile.
+  if not sample then
+   sample=CreateFrame("Frame","AuraVisionComboSample",UIParent)
+   sample:SetSize(216,270)
+   sample:SetClampedToScreen(true)
+   sample:SetFrameStrata("MEDIUM")
+   sample:EnableMouse(false)
+   sampleHP=surface(sample,0,-94,216,21,.29,.49,.12)
+   label(sampleHP,7,-4,"Тест • Здоровье цели")
+   local cast=surface(sample,0,-120,216,17,.06,.05,.04)
+   local bar=cast:CreateTexture(nil,"ARTWORK")
+   bar:SetPoint("TOPLEFT",2,-2)
+   bar:SetSize(132,13)
+   bar:SetColorTexture(.74,.42,.09,1)
+   label(cast,7,-2,"Огненный шар")
+  end
+  local x=w:GetCenter()
+  local side=(x and x>UIParent:GetCenter()) and -1 or 1
+  if sampleSide~=side then
+   sampleSide=side
+   sample:ClearAllPoints()
+   sample:SetPoint(side==1 and "LEFT" or "RIGHT",w,side==1 and "RIGHT" or "LEFT",side*12,-80)
+  end
+  sample:Show()
+  return sampleHP,216,28
+ end
+ local function hide()
+  if sample then sample:Hide() end
+  if not anchor then return end
+  combo:ClearAllPoints()
+  anchor,token=nil,nil
+  combo:Hide()
+ end
+ -- Three columns (empty, charged, full) and six rows in a 256 x 512 atlas.
+ comboArt=function(t,style,phase)
+  t:SetTexCoord(phase/4,(phase+1)/4,(style-1)/8,style/8)
+ end
+ local function number(f,method)
+  if not f or not f[method] then return end
+  local ok,v=pcall(f[method],f)
+  if ok and not secret(v) and type(v)=="number" then return v end
+ end
+ local function visible(f)
+  return f and not (f.IsForbidden and f:IsForbidden()) and (not f.IsVisible or f:IsVisible())
+ end
+ local function plateLayout()
+  if not C_NamePlate or not C_NamePlate.GetNamePlateForUnit then return end
+  local plate=C_NamePlate.GetNamePlateForUnit("target")
+  if not visible(plate) then return end
+  local tp=plate.TPFrame
+  local visual=tp and tp.visual
+  local hp=visual and (visual.Healthbar or visual.healthbar)
+  local cast=visual and (visual.Castbar or visual.castbar)
+  local unit=plate.UnitFrame
+  if not visible(hp) then
+   local bars=unit and (unit.HealthBarsContainer or unit.healthBarsContainer)
+   hp=unit and ((bars and bars.healthBar) or unit.healthBar or unit.HealthBar or bars)
+   cast=unit and (unit.CastBarsContainer or unit.castBar or unit.CastBar)
+   hp=hp or unit or plate
+   if not visible(hp) then return end
+  end
+  local base=number(UIParent,"GetEffectiveScale") or 1
+  local scale=(number(hp,"GetEffectiveScale") or base)/base
+  local width=math.max(90,math.min(300,(number(hp,"GetWidth") or 130)*scale))
+  -- Always leave the cast lane open, including between casts. GetBottom can
+  -- be unavailable for protected frames, so keep a size-based minimum.
+  local gap=width*.13
+  if cast and not (cast.IsForbidden and cast:IsForbidden()) then
+   local cs=(number(cast,"GetEffectiveScale") or base)/base
+   local y1,y2=number(hp,"GetBottom"),number(cast,"GetBottom")
+   local dy=y1 and y2 and y1*scale-y2*cs
+   if dy and dy>0 and dy<width*.6 then gap=math.max(gap,dy+width*.02)
+   else gap=math.max(gap,(number(cast,"GetHeight") or 0)*cs+width*.04) end
+  end
+  local u=plate.namePlateUnitToken or (unit and unit.unit)
+  return hp,width,math.floor(gap+.5),not secret(u) and u or nil
+ end
+ local function positionCombo(max,preview)
+  local ok,hp,width,gap,u=pcall(plateLayout)
+  if not ok then hp=nil end
+  if comboTestUntil and not hp then
+   hp,width,gap=samplePlate()
+  elseif sample then sample:Hide() end
+  if not hp then
+   if not preview then return false end
+   hp,width,gap=panel,math.min(db.width,240),6
+  end
+  local step=math.floor(width*.85/math.max(5,max)+.5)
+  if anchor==hp and token==u and spacing==step then gap=math.max(gap,offset) end
+  -- The cached cast clearance and the signed user adjustment are independent.
+  if anchor~=hp or offset~=gap or combo.shift~=db.comboY then
+   combo:ClearAllPoints()
+   combo:SetPoint("TOP",hp,"BOTTOM",0,db.comboY-gap)
+   combo.shift=db.comboY
+  end
+  anchor,token,offset=hp,u,gap
+  if spacing~=step or combo.limit~=max then
+   spacing,combo.limit=step,max
+   combo:SetSize(step*max,step)
+   for i=1,max do
+    local t=combo.gems[i]
+    if not t then
+     t=combo:CreateTexture(nil,"ARTWORK")
+     t:SetTexture("Interface\\AddOns\\AuraVision\\Combo.tga")
+     combo.gems[i]=t
+    end
+    t:SetSize(step-1,step-1)
+    t:ClearAllPoints()
+    t:SetPoint("CENTER",combo,"CENTER",(i-(max+1)/2)*step,0)
+    t:Show()
+   end
+   for i=max+1,#combo.gems do combo.gems[i]:Hide() end
+  end
+  return true
+ end
+ updateCombo=function(preview)
+  watch=false
+  if not db or db.hideCombo then hide() return end
+  preview=comboTestUntil or preview
+  local _,class=UnitClass("player")
+  local cat=class=="DRUID" and GetShapeshiftFormID and GetShapeshiftFormID()==1
+  if (not comboTestUntil and class~="ROGUE" and not cat) or
+     (not preview and (not UnitExists("target") or UnitIsDeadOrGhost("target"))) then hide() return end
+  local power=Enum and Enum.PowerType and Enum.PowerType.ComboPoints or 4
+  local max=UnitPowerMax and UnitPowerMax("player",power)
+  if secret(max) or not max or max<1 or max>10 then max=5 end
+  local value
+  if comboTestUntil then
+   -- Start at three, cycle through every fill level and hold full for a beat.
+   local tick=math.floor(GetTime()-(comboTestUntil-40))
+   value=math.min(max,1+(tick+2)%(max+1))
+  elseif preview then value=max
+  else
+   value=GetComboPoints and GetComboPoints("player","target")
+   if secret(value) then hide() return end
+   if value==nil and UnitPower then value=UnitPower("player",power) end
+  end
+  if secret(value) or not value or (value==0 and not combat) then hide() return end
+  watch=true
+  if layoutDirty or not anchor or combo.limit~=max or combo.preview~=preview or combo.shift~=db.comboY then
+   local ok,placed=pcall(positionCombo,max,preview)
+   layoutDirty=false
+   if not ok or not placed then hide() return end
+   combo.preview=preview
+  end
+  value=math.min(value,max)
+  if combo.opacity~=db.opacity then combo:SetAlpha(db.opacity/100) combo.opacity=db.opacity end
+  if combo.points~=value or combo.style~=db.comboStyle or combo.capacity~=max then
+   combo.points,combo.style,combo.capacity=value,db.comboStyle,max
+   for i=1,max do
+    local phase=i>value and 0 or value==max and 2 or 1
+    comboArt(combo.gems[i],db.comboStyle,phase)
+   end
+  end
+  combo:Show()
+ end
+ comboPlateEvent=function(event,u)
+  if not watch then return end
+  if event=="NAME_PLATE_UNIT_REMOVED" then
+   if token and token==u then hide() return end
+   if token then return end
+  elseif event=="NAME_PLATE_UNIT_ADDED" then
+   if UnitIsUnit and not UnitIsUnit(u,"target") then return end
+  else
+   hide()
+   return -- PLAYER_TARGET_CHANGED and PLAYER_ENTERING_WORLD also call refresh.
+  end
+  layoutDirty=true
+  updateCombo(testing or editing)
+ end
+ -- A plate can be styled after NAME_PLATE_UNIT_ADDED or recycled in combat.
+ -- Movement itself is handled by the anchor, no per-frame coordinate copies.
+ checkComboPlate=function(dt)
+  if not watch then return end
+  elapsed=elapsed+dt
+  if elapsed>=.2 then
+   elapsed=0
+   layoutDirty=true
+   updateCombo(testing or editing)
+  end
+ end
+end
 local function refresh()
  if not db then return end
  local edit=inEditor()
@@ -575,6 +838,7 @@ local function refresh()
  watchThreshold=false
  for _,e in ipairs(db.procs) do if e.minStacks then watchThreshold=true break end end
  local demo=edit or testing
+ updateCombo(demo)
  if panel.opacity~=db.opacity then panel:SetAlpha(db.opacity/100) panel.opacity=db.opacity end
  if editing~=edit then
   stop()
@@ -602,7 +866,7 @@ local function refresh()
   end
   b.count:SetText(count or "")
   b:SetAlpha(1)
-  if entry and entry.barPos then b:SetStatusBarColor(.12,.67,.68) else b:SetStatusBarColor(.98,.46,.17) end
+  if entry and entry.selfBuff then b:SetStatusBarColor(.16,.78,.34) elseif entry and entry.barPos then b:SetStatusBarColor(.12,.67,.68) else b:SetStatusBarColor(.98,.46,.17) end
   b.pic:SetDesaturated(false)
   b.pic:SetTexture(pic or icon)
   b.title:SetText(name)
@@ -653,6 +917,15 @@ local function refresh()
   for _,e in ipairs(db.list) do
    local a=found[e]
    local t=saved and saved[e]
+   if not a and restricted and roots(e) then
+    local get=C_UnitAuras.GetAuraDataBySpellName
+    local direct=lookup(get,"target",e.name,"HARMFUL|PLAYER")
+    if direct and not secret(direct.sourceUnit) and direct.sourceUnit=="player"
+      and not secret(direct.spellId) and not secret(direct.expirationTime)
+      and not secret(direct.duration) and not secret(direct.icon)
+      and (not e.bind or direct.spellId==e.bind)
+      and (not direct.expirationTime or direct.expirationTime==0 or direct.expirationTime>now) then a=direct end
+   end
    learnStacks(e,a)
    if e.minStacks and not enough(e,a) then
     if saved then saved[e]=nil end
@@ -663,8 +936,9 @@ local function refresh()
      if not saved then saved=current(true) end
      if not t then t={} saved[e]=t end
      t.duration,t.expires,t.pending=a.duration,a.expirationTime,nil
+     t.instance=not secret(a.auraInstanceID) and a.auraInstanceID or nil
     elseif saved then saved[e]=nil end
-   elseif t and t.expires>now and restricted then
+   elseif t and t.expires>now and restricted and not roots(e) then
     row("~ "..e.name,e.pic,t.duration,t.expires,nil,e)
    elseif t and (t.expires<=now or not t.pending or now>t.pending) then saved[e]=nil end
   end
@@ -729,7 +1003,7 @@ local function movePanel(arg)
  else manual=not manual end
  refresh()
 end
-local w=CreateFrame("Frame","AuraVisionWindow",UIParent)
+w=CreateFrame("Frame","AuraVisionWindow",UIParent)
 w:SetSize(518,590)
 fill(w,"BACKGROUND",0,.63,.48,.26)
 fill(w,"BORDER",2,.055,.047,.045)
@@ -751,7 +1025,7 @@ w:SetScript("OnDragStart",w.StartMoving)
 w:SetScript("OnDragStop",w.StopMovingOrSizing)
 w:Hide()
 table.insert(UISpecialFrames,"AuraVisionWindow")
-local heading=label(header,51,-13,"AuraVision 0.32")
+local heading=label(header,51,-13,"AuraVision 1.0.0")
 heading:SetFont(STANDARD_TEXT_FONT,15,"OUTLINE")
 heading:SetTextColor(1,.83,.47)
 local content=CreateFrame("Frame",nil,w)
@@ -835,7 +1109,7 @@ local function draw()
  page=math.min(page,math.max(1,math.ceil(#list/7)))
  local hasSelection=false
  for i=(page-1)*7+1,page*7 do
-  if mode=="dots" and selected and list[i]==selected then hasSelection=true end
+  if mode=="dots" and selected and not selected.barPos and list[i]==selected then hasSelection=true end
  end
  if not hasSelection then
   selected=nil
@@ -853,7 +1127,7 @@ local function draw()
    r.pic:SetTexture(e.pic or 134400)
    r.title:SetText(e.name)
    stackControl(r,e)
-   r.sub:SetText(e.barPos and "Прок на персонаже" or e.bind and ("Эффект "..e.bind) or (e.item and (e.sid and ("Эффект "..e.sid) or "Укажите ID эффекта") or "По названию и ID"))
+   r.sub:SetText(e.selfBuff and "|cff58e984Бафф на мне|r" or e.barPos and "Прок на персонаже" or e.bind and ("Эффект "..e.bind) or (e.item and (e.sid and ("Эффект "..e.sid) or "Укажите ID эффекта") or "По названию и ID"))
    if mode=="procs" or e.barPos then r.pick:SetText(e.barPos and "Полоска" or "Иконка")
    else r.pick:SetText("ID дебаффа") end
   end
@@ -870,6 +1144,14 @@ local function add(e)
  box:SetText("")
  for _,v in ipairs(db.list) do
   if v.item==e.item and v.id==e.id then selected=v print("AuraVision: уже в списке") draw() return end
+ end
+ if helpful(e) then
+  local buff=moveBuff(e,#merged()+1)
+  selected=nil
+  page=math.ceil(buff.barPos/7)
+  scanPlayer()
+  draw()
+  return
  end
  table.insert(db.list,e)
  page=math.ceil(#merged()/7)
@@ -1132,6 +1414,8 @@ bindButton=button(left,133,-35,96,"Привязать",function()
  local newID=id>0 and id or nil
  if selected.bind~=newID then selected.stackable=nil selected.stackConfirmed=nil selected.minStacks=nil end
  selected.bind=newID
+ migrateBuffs()
+ if selected.barPos then selected=nil scanPlayer() end
  box:SetText("")
  box:ClearFocus()
  draw()
@@ -1157,7 +1441,7 @@ local function option(key,caption,y,lo,hi)
  settingsSliders[key]={slider=f,text=t,caption=caption}
  f:SetOrientation("HORIZONTAL")
  f:SetSize(460,20)
- f:SetPoint("TOPLEFT",24,y-22)
+ f:SetPoint("TOPLEFT",24,y-18)
  local track=f:CreateTexture(nil,"BACKGROUND")
  track:SetSize(460,5)
  track:SetPoint("CENTER")
@@ -1176,39 +1460,115 @@ local function option(key,caption,y,lo,hi)
  end)
  return f
 end
-option("opacity","Непрозрачность, %",-305,10,100)
-option("textSize","Размер текста",-255,9,22)
-option("rowHeight","Высота полосок",-105,16,48)
-option("gap","Расстояние между полосками",-155,0,100)
-option("countSize","Размер цифр стаков",-355,10,26)
-option("iconSize","Размер значков проков",-205,20,90)
-local slider=option("width","Ширина полосок",-55,140,520)
+option("opacity","Непрозрачность, %",-268,10,100)
+option("textSize","Размер текста",-226,9,22)
+option("rowHeight","Высота полосок",-100,16,48)
+option("gap","Расстояние между полосками",-142,0,100)
+option("countSize","Размер цифр стаков",-310,10,26)
+option("iconSize","Размер значков проков",-184,20,90)
+local slider=option("width","Ширина полосок",-58,140,520)
 do
  local fonts={"Обычный","Имена","Урон"}
  local function switch(fn)
   return function() fn() updateSettings() refresh() end
  end
- local count=button(settings,20,-406,230,"",switch(function() db.hideCounts=not db.hideCounts end))
- local names=button(settings,258,-406,230,"",switch(function() db.hideNames=not db.hideNames end))
- local font=button(settings,20,-437,230,"",switch(function() db.font=db.font%3+1 end))
- local test=button(settings,258,-437,230,"",switch(function()
+ local count=button(settings,20,-354,230,"",switch(function() db.hideCounts=not db.hideCounts end))
+ local names=button(settings,258,-354,230,"",switch(function() db.hideNames=not db.hideNames end))
+ local font=button(settings,20,-385,230,"",switch(function() db.font=db.font%3+1 end))
+ local test=button(settings,258,-385,230,"",switch(function()
   if configAllowed() then
+   comboTestUntil=nil
    if testing then testing=false scanPlayer() else testing=GetTime()+40 end
   end
  end))
+ local styles=P.comboStyles
+ local choices={}
+ local group=surface(settings,16,-449,486,94,.10,.08,.065)
+ local heading=label(group,12,-10,"Комбо-очки")
+ heading:SetTextColor(1,.8,.36)
+ local selectedStyle=label(group,12,-29,"")
+ local showCombo=button(group,9,-58,155,"",switch(function()
+  db.hideCombo=not db.hideCombo
+  comboTestUntil=nil
+ end))
+ local tryCombo=button(group,170,-58,109,"",switch(function()
+  if db.hideCombo or not configAllowed() then return end
+  if testing then testing=false scanPlayer() end
+  comboTestUntil=not comboTestUntil and GetTime()+40 or nil
+ end))
+ local function hint(b,text,detail)
+  b:SetScript("OnEnter",function(self)
+   GameTooltip:SetOwner(self,"ANCHOR_TOP")
+   GameTooltip:SetText(text)
+   GameTooltip:AddLine(detail,1,.83,.47,true)
+   GameTooltip:Show()
+  end)
+  b:SetScript("OnLeave",function() GameTooltip:Hide() end)
+ end
+ hint(tryCombo,"Тест комбо-очков","Выберите цель или настройте положение на примере рядом с окном. При входе в бой тест завершится.")
+ local function arrow(x,direction)
+  local b=button(group,x,-58,30,"",switch(function()
+   local step=IsShiftKeyDown and IsShiftKeyDown() and 5 or 1
+   db.comboY=math.max(-P.comboRange,math.min(P.comboRange,db.comboY+direction*step))
+  end))
+  local t=b:CreateTexture(nil,"ARTWORK")
+  t:SetTexture(direction>0 and "Interface\\ChatFrame\\UI-ChatIcon-ScrollUp-Up" or "Interface\\ChatFrame\\UI-ChatIcon-ScrollDown-Up")
+  t:SetSize(21,21)
+  t:SetPoint("CENTER")
+  hint(b,direction>0 and "Поднять комбо-очки" or "Опустить комбо-очки","Нажатие сдвигает ряд на 1, с зажатым Shift — на 5.")
+  return b
+ end
+ local down,up=arrow(288,-1),arrow(368,1)
+ local shift=label(group,319,-60,"")
+ shift:SetSize(48,20)
+ shift:SetJustifyH("CENTER")
+ local reset=button(group,404,-58,73,"Сброс",switch(function() db.comboY=0 end))
+ hint(reset,"Сбросить смещение","Вернуть комбо-очки на исходную высоту под полоской каста.")
+ settings:SetScript("OnHide",function()
+  if comboTestUntil then comboTestUntil=nil updateCombo(testing or editing) end
+ end)
+ for i=1,#styles do
+  local choice=button(group,247+(i-1)*39,-9,35,"",switch(function() db.comboStyle=i end))
+  choice:SetHeight(38)
+  local t=choice:CreateTexture(nil,"ARTWORK")
+  t:SetTexture("Interface\\AddOns\\AuraVision\\Combo.tga")
+  t:SetPoint("CENTER")
+  t:SetSize(34,34)
+  comboArt(t,i,1)
+  choices[i]=choice
+ end
  updateSettings=function()
+  showCombo:SetText(db.hideCombo and "Показать комбо-очки" or "Скрыть комбо-очки")
+  heading:SetText(db.hideCombo and "Комбо-очки  |cffaaaaaaВыкл.|r" or "Комбо-очки  |cff79df85Вкл.|r")
+  tryCombo:SetText(comboTestUntil and "Стоп" or "Тест (40 сек.)")
+  tryCombo:SetEnabled(not db.hideCombo and not combat)
+  down:SetEnabled(not db.hideCombo and db.comboY> -P.comboRange)
+  up:SetEnabled(not db.hideCombo and db.comboY<P.comboRange)
+  shift:SetText((db.comboY>0 and "+" or "")..db.comboY)
+  reset:SetEnabled(not db.hideCombo and db.comboY~=0)
+  selectedStyle:SetText(styles[db.comboStyle])
+  for i,choice in ipairs(choices) do
+   choice:SetEnabled(not db.hideCombo)
+   choice:SetAlpha(db.hideCombo and .45 or 1)
+   if i==db.comboStyle then
+    choice.edge:SetColorTexture(1,.8,.36,1)
+    choice.face:SetColorTexture(.38,.23,.08,1)
+   else
+    choice.edge:SetColorTexture(.42,.32,.2,1)
+    choice.face:SetColorTexture(.1,.085,.07,1)
+   end
+  end
   count:SetText(db.hideCounts and "Показать цифры стаков" or "Скрыть цифры стаков")
   names:SetText(db.hideNames and "Показать названия" or "Скрыть названия")
   font:SetText("Шрифт • "..fonts[db.font])
-  test:SetText(testing and "Завершить тест" or "Тестовый режим")
+  test:SetText(testing and "Завершить тест" or "Тестовый режим (40 сек.)")
  end
 end
-button(settings,20,-469,110,"Ниже",function() db.y=(db.y or 110)-3 place() end)
-button(settings,140,-469,110,"Выше",function() db.y=(db.y or 110)+3 place() end)
-button(settings,258,-469,230,"Переместить панель",function()
+button(settings,20,-416,110,"Ниже",function() db.y=(db.y or 110)-3 place() end)
+button(settings,140,-416,110,"Выше",function() db.y=(db.y or 110)+3 place() end)
+button(settings,258,-416,230,"Переместить панель",function()
  if configAllowed() then testing=false w:Hide() movePanel("") end
 end)
-label(settings,20,-508,"Тест завершится через 40 секунд или при входе в бой.")
 local function endResize()
  resizing=nil
  grip:SetScript("OnUpdate",nil)
@@ -1356,6 +1716,7 @@ local function activate(profile)
  db=profile
  db.list=db.list or {}
  db.procs=db.procs or {}
+ migrateBuffs()
  -- Discard old, manually enabled controls without discarding configured thresholds.
  for _,entries in ipairs({db.list,db.procs}) do
   for _,e in ipairs(entries) do
@@ -1380,6 +1741,15 @@ local function activate(profile)
  db.opacity=db.opacity or 100
  db.textSize=db.textSize or 12
  db.font=db.font or 1
+ -- In 0.34 both classes defaulted to cat eyes. Migrate that default once,
+ -- then respect any explicit choice, including eyes on a rogue.
+ local _,class=UnitClass("player")
+ if not P.comboStyles[db.comboStyle] or (db.hideCombo==nil and db.comboStyle==4 and class=="ROGUE") then
+  db.comboStyle=class=="ROGUE" and 6 or 4
+ end
+ if db.hideCombo==nil then db.hideCombo=false end
+ db.comboY=math.max(-P.comboRange,math.min(P.comboRange,math.floor(tonumber(db.comboY) or 0)))
+ comboTestUntil=nil
  testing=false
  updateSettings()
  slider:SetValue(db.width)
@@ -1406,18 +1776,34 @@ events:SetScript("OnEvent",function(self,event,u,cast,id)
   P.account.barTrace=P.account.barTrace or {}
   -- Keep the old character file as a fallback for the first migration.
   for _,ev in ipairs({"PLAYER_ENTERING_WORLD","PLAYER_TARGET_CHANGED","UNIT_AURA","PLAYER_REGEN_DISABLED","PLAYER_REGEN_ENABLED","UNIT_HEALTH","UNIT_SPELLCAST_SUCCEEDED","SPELLS_CHANGED"}) do self:RegisterEvent(ev) end
+  for _,ev in ipairs({"NAME_PLATE_UNIT_ADDED","NAME_PLATE_UNIT_REMOVED","UNIT_POWER_UPDATE","UNIT_POWER_FREQUENT","UNIT_MAXPOWER","UNIT_COMBO_POINTS","UPDATE_SHAPESHIFT_FORM","PLAYER_COMBO_POINTS"}) do pcall(self.RegisterEvent,self,ev) end
   for _,ev in ipairs(talentEvents) do pcall(self.RegisterEvent,self,ev) end
- elseif event=="SPELLS_CHANGED" then names=setmetatable({},{__mode="k"})
+ elseif event=="NAME_PLATE_UNIT_ADDED" or event=="NAME_PLATE_UNIT_REMOVED" then
+  comboPlateEvent(event,u)
+ elseif event=="UPDATE_SHAPESHIFT_FORM" or event=="PLAYER_COMBO_POINTS" or event=="UNIT_COMBO_POINTS" or
+  ((event=="UNIT_POWER_UPDATE" or event=="UNIT_POWER_FREQUENT" or event=="UNIT_MAXPOWER") and u=="player" and (not cast or cast=="COMBO_POINTS")) then
+  updateCombo(testing or editing)
+ elseif event=="SPELLS_CHANGED" then rootName=nil names=setmetatable({},{__mode="k"})
  elseif event=="UNIT_SPELLCAST_SUCCEEDED" then
   if u=="player" then rememberCast(id) refresh() end
- elseif event=="PLAYER_REGEN_DISABLED" then combat=true manual=false testing=false updateSettings() scanPlayer() refresh()
- elseif event=="PLAYER_REGEN_ENABLED" then combat=false history={} anonymous={} applyProfile() scanPlayer() refresh()
+ elseif event=="PLAYER_REGEN_DISABLED" then
+  combat=true manual=false testing=false comboTestUntil=nil
+  updateSettings() scanPlayer() refresh()
+ elseif event=="PLAYER_REGEN_ENABLED" then
+  combat=false history={} anonymous={}
+  applyProfile() updateSettings() scanPlayer() refresh()
  elseif event=="PLAYER_TARGET_CHANGED" then
+  comboPlateEvent(event)
   anonymous={}
   -- refresh retires only stale target rows. Player procs stay visible.
   recheck=.16
   refresh()
- elseif event=="PLAYER_ENTERING_WORLD" then combat=UnitAffectingCombat("player") and true or false if combat then testing=false manual=false updateSettings() end applyProfile() scanPlayer() refresh()
+ elseif event=="PLAYER_ENTERING_WORLD" then
+  comboPlateEvent(event)
+  comboTestUntil=nil
+  combat=UnitAffectingCombat("player") and true or false
+  if combat then testing=false manual=false end
+  applyProfile() updateSettings() scanPlayer() refresh()
  elseif event=="ACTIVE_TALENT_GROUP_CHANGED" or event=="ACTIVE_COMBAT_CONFIG_CHANGED" or event=="PLAYER_TALENT_UPDATE" or event=="PLAYER_SPECIALIZATION_CHANGED" then
   pendingProfile=true
  elseif event=="UNIT_AURA" and u=="player" then
@@ -1435,11 +1821,30 @@ events:SetScript("OnEvent",function(self,event,u,cast,id)
   if watchThreshold then stackElapsed=.05 end
   if w:IsShown() then inspect() updateProcRows() end
   if #db.procs>0 then refresh() end
- elseif u=="target" and (event=="UNIT_AURA" or UnitIsDeadOrGhost("target")) then refresh() end
+ elseif u=="target" and (event=="UNIT_AURA" or UnitIsDeadOrGhost("target")) then
+  local saved=current()
+  if saved and event=="UNIT_AURA" and not secret(cast) and type(cast)=="table" then
+   local removed=cast.removedAuraInstanceIDs
+   if not secret(removed) and type(removed)=="table" then
+    for _,instance in ipairs(removed) do
+     if not secret(instance) then
+      for e,timer in pairs(saved) do if timer.instance==instance then saved[e]=nil end end
+     end
+    end
+   end
+  end
+  refresh()
+ end
 end)
 local elapsed,specElapsed=0,0
 events:SetScript("OnUpdate",function(_,dt)
  if not db then return end
+ if comboTestUntil and GetTime()>=comboTestUntil then
+  comboTestUntil=nil
+  updateSettings()
+  updateCombo(testing or editing)
+ end
+ checkComboPlate(dt)
  if testing and GetTime()>=testing then
   testing=false
   updateSettings()
@@ -1516,7 +1921,7 @@ end)
 local function checkTarget()
  if not UnitExists("target") then print("AuraVision: выберите врага") return end
  refresh()
- print("AuraVision 0.32: панель",panel:IsShown() and "видна" or "скрыта")
+ print("AuraVision 1.0.0: панель",panel:IsShown() and "видна" or "скрыта")
  print("Бой:",tostring(combat),"Ограничение аур:",tostring(restricted))
  for i=1,80 do
   local a=mine("target",i)
@@ -1527,7 +1932,7 @@ end
 local function checkProcs()
  scanPlayer()
  refresh()
- print("AuraVision 0.32 • Проверка усилений")
+ print("AuraVision 1.0.0 • Проверка усилений")
  if nativeError then print("AuraContainer:",nativeError) end
  for _,e in ipairs(db.procs) do
   local a=active[e.id or e.name]
@@ -1551,7 +1956,7 @@ SlashCmdList.AURAVISION=function(msg)
  elseif cmd=="procs" then checkProcs()
  elseif cmd=="trace" then
   local t=P.account.barTrace or {}
-  print("AuraVision 0.32 • последние изменения полосок")
+  print("AuraVision 1.0.0 • последние изменения полосок")
   for i=math.max(1,#t-11),#t do print(t[i]) end
  else print("/av   /av move   /av move reset   /av check   /av procs") end
 end
